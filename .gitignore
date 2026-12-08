@@ -1,0 +1,10 @@
+.env
+.env.*
+indice_sol.json
+CLAVE SOL.xlsx
+CLAVES SOL - SUNAT.xlsx
+aprobacion*.json
+descargas/
+outputs/
+.playwright-mcp/
+__pycache__/
