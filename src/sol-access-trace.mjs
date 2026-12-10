@@ -3,6 +3,78 @@ import { isOfficialSunat, solSurfaceKind } from './navigation.mjs';
 
 const browserEvents = new Set(['pointer_control', 'pointer_otro', 'clic_control', 'clic_otro', 'submit', 'invalid', 'cambio', 'perdida_foco']);
 const accessResources = new Set(['document', 'fetch', 'xhr', 'preflight', 'ping']);
+const initializationResources = new Set(['script', 'xhr', 'fetch', 'preflight']);
+
+export async function accessFormState(frame, selectors) {
+    return frame.evaluate(selectors => {
+        const control = document.querySelector('#btnAceptar');
+        const fields = selectors.map(selector => document.querySelector(selector));
+        const forms = new Set([control, ...fields].map(element => element?.form).filter(Boolean));
+        const invalid = [...forms].flatMap(form => [...form.elements])
+            .filter(element => element.willValidate && !element.validity.valid);
+        return {
+            documento: document.readyState,
+            control: !control ? 'ausente' : control.type === 'submit' ? 'submit' : 'otro',
+            formularioAsociado: Boolean(control?.form),
+            omiteValidacionNativa: Boolean(control?.formNoValidate || control?.form?.noValidate),
+            camposInvalidos: invalid.filter(element => fields.includes(element)).length,
+            otrosControlesInvalidos: invalid.filter(element => !fields.includes(element)).length,
+        };
+    }, selectors).catch(() => ({ documento: 'no_observado' }));
+}
+
+export function observeAccessBootstrap() {
+    const pages = new Set();
+    const problems = new Map();
+    let phase = 'antes_activacion';
+    let omitted = 0;
+    let finished = false;
+    const record = (kind, detail) => {
+        const key = JSON.stringify([phase, kind, detail]);
+        const entry = problems.get(key);
+        if (entry) entry.total++;
+        else if (problems.size < 32) problems.set(key, { fase: phase, clase: kind, ...detail, total: 1 });
+        else omitted++;
+    };
+    const resource = (request, outcome) => {
+        const type = request.resourceType();
+        if (!initializationResources.has(type)) return;
+        record('recurso', { tipo: type, destino: solSurfaceKind(request.url()), resultado: outcome });
+    };
+    const onResponse = response => {
+        if (response.status() >= 400) resource(response.request(), response.status());
+    };
+    const onFailure = request => resource(request, 'interrumpido');
+    const onError = error => {
+        const type = String(error).match(/\b(?:ReferenceError|TypeError|SyntaxError|RangeError|AggregateError)\b/)?.[0];
+        record('javascript', { tipo: type ?? 'otro' });
+    };
+    const onConsole = message => {
+        if (message.type() !== 'error') return;
+        const value = message.text();
+        if (/content security policy/i.test(value)) record('seguridad_navegador', { tipo: 'CSP' });
+        else if (/\bCORS\b|cross-origin request blocked/i.test(value)) record('seguridad_navegador', { tipo: 'CORS' });
+    };
+    const observe = page => {
+        if (finished || pages.has(page)) return;
+        pages.add(page);
+        page.on('response', onResponse).on('requestfailed', onFailure).on('pageerror', onError)
+            .on('console', onConsole).on('popup', observe);
+    };
+    return {
+        observe,
+        markActivation: () => { phase = 'desde_activacion'; },
+        finish: () => {
+            if (finished) return;
+            finished = true;
+            for (const page of pages) {
+                page.off('response', onResponse).off('requestfailed', onFailure).off('pageerror', onError)
+                    .off('console', onConsole).off('popup', observe);
+            }
+            return { ventanasObservadas: pages.size, incidencias: [...problems.values()], incidenciasOmitidasPorLimite: omitted };
+        },
+    };
+}
 
 export async function observeAccessForm(page, frame, fields, onClick = () => {}) {
     const prefix = '[SOL-ENVIO-' + randomUUID() + '] ';

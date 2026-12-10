@@ -10,8 +10,9 @@ import { portalRestriction, submitVerifiedForm, waitForPilotMenu } from '../src/
 import { LabError } from '../src/session.mjs';
 import { companyCheck, consultTRegistro, downloadTRegistroReport } from '../src/t-registro.mjs';
 import { SolSession } from '../src/sol-session.mjs';
+import { createAssistedAccessCheck, portalAccessRestriction } from '../src/sol-restrictions.mjs';
 import { selectTRegistroCompany } from '../src/t-registro-command.mjs';
-import { observeAccessForm } from '../src/sol-access-trace.mjs';
+import { accessFormState, observeAccessBootstrap, observeAccessForm } from '../src/sol-access-trace.mjs';
 
 const menuUrl = 'https://e-menu.sunat.gob.pe/';
 const loginUrl = 'https://api-seguridad.sunat.gob.pe/';
@@ -151,6 +152,164 @@ test('SUNAT distingue el rechazo explícito en el acceso de un formulario visibl
     });
 });
 
+test('Valida tus datos de contacto permite Ficha RUC sólo con la opción oficial habilitada', async () => {
+    await withBrowser(true, async (_browser, context) => {
+        const contactUrl = appUrl + 'validacion-contacto';
+        const blocked = 'validación del portal que requiere intervención';
+        for (const [label, attributes, warning, restriction] of [
+            ['Finalizar', '', '', blocked],
+            ['Continuar sin confirmar', 'disabled', '', blocked],
+            ['Continuar sin confirmar', 'hidden', '', blocked],
+            ['Continuar sin confirmar', '', '<input id="captcha">', 'CAPTCHA'],
+            ['Continuar sin confirmar', '', '<p>Acceso restringido</p>', 'restricción'],
+            ['Continuar sin confirmar', '', `<iframe src="${loginUrl}"></iframe>`, 'credenciales_rechazadas'],
+            ['Continuar sin confirmar', '', '', null],
+        ]) {
+            const page = await context.newPage();
+            await mockPages(page, {
+                [menuUrl]: menu(`document.body.insertAdjacentHTML('beforeend','<iframe src="${appUrl}ficha"></iframe>')`)
+                    + warning + `<iframe id="ifrVCE" src="${contactUrl}"></iframe>`
+                    + `<script>globalThis.deferrals=0;
+                        addEventListener('message', event => {
+                            if (event.data === 'aplazar') {
+                                deferrals++;
+                                setTimeout(() => { document.querySelector('#ifrVCE').hidden = true; }, 100);
+                            }
+                        });</script>`,
+                [contactUrl]: '<h1>Valida tus datos de contacto</h1>'
+                    + `<button id="btnFinalizarValidacionDatos" ${attributes}
+                        onclick="if (event.isTrusted) parent.postMessage('aplazar', '*')">${label}</button>`
+                    + '<button onclick="document.body.dataset.envio = true">Enviar códigos de verificación</button>',
+                [appUrl + 'ficha']: ficha,
+                [loginUrl]: '<p>El usuario o la contraseña son incorrectos.</p>',
+            });
+            await page.goto(menuUrl);
+            const contact = page.frames().find(frame => frame.url() === contactUrl);
+            if (restriction) {
+                assert.equal(await portalAccessRestriction([page], true), restriction);
+                assert.equal(await page.evaluate(() => deferrals), 0);
+                assert.equal(await page.evaluate(() => fichaClicks), 0);
+            } else {
+                const check = async () => assert.equal(await portalAccessRestriction([page], true), null);
+                const signal = new AbortController().signal;
+                const [session] = await Promise.all([waitForPilotMenu(page, marker, check, signal, { report: () => {} }), check()]);
+                assert.equal(await readOfficialRuc(await session.verifyCompany()), marker);
+                assert.equal(await page.evaluate(() => deferrals), 1);
+                assert.equal(await page.evaluate(() => fichaClicks), 1);
+            }
+            assert.equal(await contact.evaluate(() => document.body.dataset.envio), undefined);
+            await page.close();
+        }
+    });
+});
+
+test('SOL cierra Informativo antes de aplazar la validación superpuesta y abrir Ficha RUC', async () => {
+    await withBrowser(true, async (_browser, context) => {
+        const contactUrl = appUrl + 'validacion-contacto';
+        for (const delayedContact of [false, true]) {
+            const page = await context.newPage();
+            await mockPages(page, {
+                [menuUrl]: menu(`pasos.push('ficha'); document.body.insertAdjacentHTML('beforeend','<iframe src="${appUrl}ficha"></iframe>')`)
+                    + `<iframe id="ifrVCE" ${delayedContact ? 'hidden' : ''} src="${contactUrl}" width="420"></iframe>
+                      <div id="aviso" role="dialog" style="position:fixed;inset:0;background:#fff">
+                        <h2>Informativo</h2><button onclick="cerrarAviso(event)">Finalizar</button>
+                      </div>
+                      <script>
+                        globalThis.pasos = [];
+                        function cerrarAviso(event) {
+                            if (!event.isTrusted) return;
+                            pasos.push('finalizar informativo');
+                            setTimeout(() => {
+                                document.querySelector('#aviso').hidden = true;
+                                pasos.push('informativo cerrado');
+                                setTimeout(() => { document.querySelector('#ifrVCE').hidden = false; }, 200);
+                            }, 150);
+                        }
+                        addEventListener('message', event => {
+                            pasos.push(event.data);
+                            if (event.data === 'continuar sin confirmar') setTimeout(() => {
+                                document.querySelector('#ifrVCE').hidden = true;
+                                pasos.push('validación cerrada');
+                            }, 150);
+                        });
+                      </script>`,
+                [contactUrl]: `<h2>Valida tus datos de contacto</h2>
+                    <button id="btnFinalizarValidacionDatos" onclick="parent.postMessage('finalizar datos', '*')">Finalizar</button>
+                    <button onclick="if (event.isTrusted) parent.postMessage('continuar sin confirmar', '*')">Continuar sin confirmar</button>
+                    <button onclick="parent.postMessage('enviar códigos', '*')">Enviar códigos</button>`,
+                [appUrl + 'ficha']: ficha,
+            });
+            await page.goto(menuUrl);
+            const check = async () => assert.equal(await portalAccessRestriction([page], true), null);
+            const signal = new AbortController().signal;
+            const [session] = await Promise.all([waitForPilotMenu(page, marker, check, signal, { report: () => {} }), check()]);
+            assert.equal(await readOfficialRuc(await session.verifyCompany({ check })), marker);
+            assert.deepEqual(await page.evaluate(() => pasos), [
+                'finalizar informativo', 'informativo cerrado', 'continuar sin confirmar', 'validación cerrada', 'ficha',
+            ]);
+            await page.close();
+        }
+    });
+});
+
+test('Ficha RUC asistida espera los clics del operador y bloquea la validación pendiente', async () => {
+    await withBrowser(true, async (_browser, context) => {
+        const contactUrl = appUrl + 'contacto-asistido';
+        const page = await context.newPage();
+        await mockPages(page, {
+            [menuUrl]: menu(`document.body.insertAdjacentHTML('beforeend','<iframe src="${appUrl}ficha"></iframe>')`)
+                + `<div id="aviso" role="dialog"><h2>Informativo</h2><button id="finalizar"
+                    onclick="pasos.push('aviso'); document.querySelector('#aviso').hidden = true;
+                    setTimeout(() => { document.querySelector('#ifrVCE').hidden = false; }, 200)">Finalizar</button></div>
+                   <iframe id="ifrVCE" hidden src="${contactUrl}"></iframe>
+                   <script>
+                     globalThis.pasos = [];
+                     document.querySelector('#divOpcionServicio2').hidden = true;
+                     addEventListener('message', event => {
+                         pasos.push(event.data);
+                         document.querySelector('#ifrVCE').hidden = true;
+                         setTimeout(() => { document.querySelector('#divOpcionServicio2').hidden = false; }, 200);
+                     });
+                   </script>`,
+            [contactUrl]: `<h2>Valida tus datos de contacto</h2><button id="btnFinalizarValidacionDatos"
+                onclick="parent.postMessage('contacto', '*')">Continuar sin confirmar</button>`,
+            [appUrl + 'ficha']: ficha,
+        });
+        await page.goto(menuUrl);
+        let notices = 0;
+        const assisted = createAssistedAccessCheck(async () => [page], { timeout: 5000, onPause: () => { notices++; } });
+        const check = async () => assert.equal(await assisted(), null);
+        const signal = new AbortController().signal;
+        const waiting = waitForPilotMenu(page, marker, check, signal, { timeout: 100, report: () => {} });
+        const concurrent = check();
+        assert.equal(await page.$eval('#aviso', el => el.hidden), false);
+        assert.deepEqual(await page.evaluate(() => pasos), []);
+        await page.click('#finalizar');
+        await (await page.waitForSelector('#ifrVCE', { visible: true })).dispose();
+        assert.deepEqual(await page.evaluate(() => pasos), ['aviso']);
+        assert.equal(await page.evaluate(() => fichaClicks), 0);
+        const frame = page.frames().find(candidate => candidate.url() === contactUrl);
+        await frame.click('#btnFinalizarValidacionDatos');
+        const [session] = await Promise.all([waiting, concurrent]);
+        assert.equal(session.page, page);
+        assert.equal(notices, 1);
+        assert.equal(await readOfficialRuc(await session.verifyCompany()), marker);
+        assert.deepEqual(await page.evaluate(() => pasos), ['aviso', 'contacto']);
+
+        await page.$eval('#ifrVCE', el => { el.hidden = false; });
+        await frame.$eval('#btnFinalizarValidacionDatos', el => { el.disabled = true; });
+        const mandatory = createAssistedAccessCheck(async () => [page], { timeout: 250, onPause: () => {} });
+        assert.match(await mandatory(), /intervención manual vencida/);
+        assert.equal(page.isClosed(), false);
+        assert.deepEqual(await page.evaluate(() => pasos), ['aviso', 'contacto']);
+
+        const blocked = createAssistedAccessCheck(async () => [page], {
+            timeout: 5000, onPause: () => page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<input id="captcha">')),
+        });
+        assert.equal(await blocked(), 'CAPTCHA');
+    });
+});
+
 test('el formulario conserva un RUC precargado, verifica los campos y hace un solo clic', async () => {
     await withBrowser(true, async (_browser, context) => {
         const page = await context.newPage();
@@ -238,10 +397,75 @@ test('la traza detecta la validación nativa de otro control asociado al formula
         await page.goto(loginUrl);
         const trace = await observeAccessForm(page, page.mainFrame(), fields);
         await submitVerifiedForm(page.mainFrame(), [marker, 'USUARIO', 'FICTICIA'], async () => {}, trace.arm);
+        assert.equal((await accessFormState(page.mainFrame(), fields)).otrosControlesInvalidos, 1);
         const result = trace.finish();
         assert.ok(result.eventos.some(event => event.evento === 'invalid'));
         assert.ok(!result.eventos.some(event => event.evento === 'submit'));
         assert.deepEqual(result.solicitudes, []);
+    });
+});
+
+test('el acceso automático espera el script asíncrono que instala el envío', async () => {
+    await withBrowser(true, async (_browser, context) => {
+        const page = await context.newPage();
+        const fields = ['#txtRuc', '#txtUsuario', '#txtContrasena'];
+        let release;
+        const dependency = new Promise(resolve => { release = resolve; });
+        let posts = 0;
+        await page.setRequestInterception(true);
+        page.on('request', async request => {
+            if (request.url() === loginUrl) return request.respond(html('<input id="txtRuc"><input id="txtUsuario">'
+                + '<input id="txtContrasena" type="password"><button id="btnAceptar" type="button">Aceptar</button>'
+                + '<script>globalThis.estadosInput=[];document.addEventListener("input",()=>estadosInput.push(document.readyState));</script>'
+                + '<script async src="/dependencia.js"></script>'));
+            if (request.url() === loginUrl + 'dependencia.js') {
+                await dependency;
+                return request.respond({ contentType: 'application/javascript', body: 'document.querySelector("#btnAceptar")'
+                    + '.onclick=()=>fetch("/envio",{method:"POST"});' });
+            }
+            if (request.url() === loginUrl + 'envio') { posts++; return request.respond({ status: 200 }); }
+            return request.abort();
+        });
+        await page.goto(loginUrl, { waitUntil: 'domcontentloaded' });
+        assert.equal((await accessFormState(page.mainFrame(), fields)).documento, 'interactive');
+        const trace = await observeAccessForm(page, page.mainFrame(), fields);
+        const timer = setTimeout(release, 700);
+        try {
+            const response = page.waitForResponse(item => item.url() === loginUrl + 'envio', { timeout: 5000 });
+            await Promise.all([response, submitVerifiedForm(page.mainFrame(), [marker, 'USUARIO', 'FICTICIA'],
+                async () => {}, trace.arm)]);
+            assert.deepEqual(new Set(await page.evaluate(() => globalThis.estadosInput)), new Set(['complete']));
+            const result = trace.finish();
+            assert.equal(result.eventos.filter(event => event.evento === 'clic_control').length, 1);
+            assert.equal(posts, 1);
+        } finally {
+            clearTimeout(timer);
+            release();
+        }
+    });
+});
+
+test('la traza distingue un recurso fallido y una excepción del clic sin guardar datos del portal', async () => {
+    await withBrowser(true, async (_browser, context) => {
+        const page = await context.newPage();
+        const bootstrap = observeAccessBootstrap();
+        bootstrap.observe(page);
+        await mockPages(page, {
+            [loginUrl]: '<script src="/fallo.js"></script>'
+                + '<button id="btnAceptar" onclick="dependenciaFicticia()">Aceptar</button>',
+        });
+        await page.goto(loginUrl);
+        bootstrap.markActivation();
+        const exception = new Promise(resolve => page.once('pageerror', resolve));
+        await page.click('#btnAceptar');
+        await exception;
+        const result = bootstrap.finish();
+        assert.deepEqual(result.incidencias, [
+            { fase: 'antes_activacion', clase: 'recurso', tipo: 'script', destino: 'acceso', resultado: 'interrumpido', total: 1 },
+            { fase: 'desde_activacion', clase: 'javascript', tipo: 'ReferenceError', total: 1 },
+        ]);
+        assert.doesNotMatch(JSON.stringify(result), /fallo\.js|dependenciaFicticia|https:/);
+        assert.equal(bootstrap.finish(), undefined);
     });
 });
 
@@ -585,7 +809,7 @@ test('T-Registro usa Búsqueda de Persona después de una lista sin coincidencia
             [appUrl + 'persona']: '<h2>Búsqueda de Persona</h2><select id="tipDocIden"><option>DNI</option></select>'
                 + '<input id="numDocIden"><input id="fecNac"><button id="btnBuscar">Buscar</button>'
                 + '<div id="resultado" hidden><div id="tdTipDocIde">DNI 00000001</div><div id="tdFecha">08/03/1990</div>'
-                + '<div id="tdFullName">PERSONA DE PRUEBA</div><input id="txtTelefono" value="999000001"></div>'
+                + '<div id="tdFullName">PERSONA DE PRUEBA</div><input id="txtTelefono" value="999000001"><div id="tdEstadoCivil">Soltero</div></div>'
                 + '<script>btnBuscar.onclick=()=>{if(numDocIden.value==="00000001" && fecNac.value==="08/03/1990") resultado.hidden=false}</script>',
         });
         await page.goto(menuUrl);
@@ -595,5 +819,10 @@ test('T-Registro usa Búsqueda de Persona después de una lista sin coincidencia
         assert.equal(queries.length, 1);
         assert.equal(queries[0].via, 'busqueda_persona');
         assert.equal(queries[0].campos.telefono, '999000001');
+        await page.goto(menuUrl);
+        const civilStatus = [];
+        await consultTRegistro(page, [socio], async () => {}, query => civilStatus.push(query),
+            { searchPerson: true, soloEstadoCivil: true, timeout: 2500 });
+        assert.deepEqual(civilStatus.map(query => query.campos), [{ estadoCivil: 'Soltero' }]);
     });
 });

@@ -108,7 +108,7 @@ export function prepareBeneficiario(data) {
             campos: Object.keys(columnLabels).filter(col => row[col] === undefined)
                 .map(col => ({ columna: col, campo: columnLabels[col], motivo: col === 'J' && correo
                     ? 'T-Registro muestra un correo de contacto. Falta confirmar que sea personal.'
-                    : 'Sin evidencia asignable a esta fila' })),
+                    : col === 'K' ? 'Pendiente de verificación en T-Registro.' : 'Sin evidencia asignable a esta fila' })),
             contrastePdfPendiente: Object.keys(info).filter(col => info[col]?.contrastePdf === 'no_confirmado'),
             fuentes: Object.fromEntries(Object.entries(info).filter(([, dato]) => dato).map(([col, dato]) => [col, dato.fuente])),
             verificacionTRegistro: verificacion,

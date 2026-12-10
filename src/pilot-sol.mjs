@@ -1,12 +1,12 @@
 import { fork } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withBrowser } from './browser.mjs';
-import { isOfficialSunat, linkedSolPages, onOrigin, openOfficialAccess, solSurfaceKind } from './navigation.mjs';
+import { isOfficialSunat, linkedSolPages, officialSessionStatus, onOrigin, openOfficialAccess, solSurfaceKind } from './navigation.mjs';
 import { SolSession } from './sol-session.mjs';
 import { LabError } from './session.mjs';
 import { menuOrigin } from './sol-catalog.mjs';
-import { portalRestriction, rejectedCredentials } from './sol-restrictions.mjs';
-import { observeAccessForm } from './sol-access-trace.mjs';
+import { createAssistedAccessCheck, portalAccessRestriction, rejectedCredentials } from './sol-restrictions.mjs';
+import { accessFormState, observeAccessBootstrap, observeAccessForm } from './sol-access-trace.mjs';
 
 export { portalRestriction } from './sol-restrictions.mjs';
 
@@ -55,6 +55,18 @@ export async function verifyCredentialStorage(backend, rucs = [], signal = new A
 
 export function readCredentialCoverage(backend, rucs) {
     return backendRequest(backend, new AbortController().signal, { cobertura: rucs });
+}
+
+export async function checkPilotFichaSession(session, check) {
+    await check();
+    if (!session.authenticated || session.page.isClosed() || !isOfficialSunat(session.page.url())) {
+        throw new LabError('La sesión de la empresa se cerró o perdió su origen oficial.');
+    }
+    for (const candidate of await linkedSolPages(session.page)) {
+        if ((await officialSessionStatus(candidate)).loginVisible) {
+            throw new LabError('SUNAT volvió a mostrar el formulario de acceso durante la operación de Ficha RUC.');
+        }
+    }
 }
 
 async function findLoginFrame(page, check, signal) {
@@ -117,6 +129,15 @@ export async function waitForPilotMenu(page, ruc, check, signal, { timeout = 45_
 }
 
 export async function submitVerifiedForm(login, values, check, onReady = () => {}, activate, onCommit = () => {}) {
+    await check();
+    if (!onOrigin(login.url(), loginOrigin)) throw new LabError('Autenticación SOL: cambió el origen del formulario.');
+    const loaded = await login.waitForFunction(() => document.readyState === 'complete', { timeout: 10_000 }).catch(error => {
+        if (error.name !== 'TimeoutError') throw error;
+        return null;
+    });
+    await loaded?.dispose();
+    await check();
+    if (!loaded) throw new LabError('Autenticación SOL: el documento de acceso no terminó de cargar dentro del plazo.');
     for (const [index, value] of values.entries()) {
         await check();
         if (!onOrigin(login.url(), loginOrigin)) throw new LabError('Autenticación SOL: cambió el origen del formulario.');
@@ -145,10 +166,11 @@ export async function submitVerifiedForm(login, values, check, onReady = () => {
     const submit = await login.$('#btnAceptar');
     try {
         if (!submit || !onOrigin(login.url(), loginOrigin)
-            || !await submit.evaluate(el => el.checkVisibility() && !el.matches(':disabled') && !el.closest('[inert],[aria-disabled="true"]'))) {
+            || !await submit.evaluate(el => document.readyState === 'complete' && el.isConnected && el.checkVisibility()
+                && !el.matches(':disabled') && !el.closest('[inert],[aria-disabled="true"]'))) {
             throw new LabError('Autenticación SOL: cambió el control de envío.');
         }
-        onReady();
+        await onReady();
         if (activate) await activate(submit);
         else await submit.click();
     } finally {
@@ -156,7 +178,7 @@ export async function submitVerifiedForm(login, values, check, onReady = () => {
     }
 }
 
-export async function withPilotSol(backend, ruc, signal, run, { deferFicha = false } = {}) {
+export async function withPilotSol(backend, ruc, signal, run, { deferFicha = false, assistedWindows = false } = {}) {
     signal.throwIfAborted();
     return withBrowser(false, async (browser, context) => {
         const close = () => { void browser.close().catch(() => {}); };
@@ -169,21 +191,24 @@ export async function withPilotSol(backend, ruc, signal, run, { deferFicha = fal
         let trace;
         let manualClicked = false;
         let phase = 'Autenticación SOL';
+        const bootstrap = observeAccessBootstrap();
         const stop = reason => {
             stopped ??= reason === 'credenciales_rechazadas'
                 ? new SolAccessError('Autenticación SOL: SUNAT indicó que las credenciales eran incorrectas.', reason)
                 : new SolAccessError(phase + ': SUNAT detuvo la operación por ' + reason + '.', 'restriccion_sol');
             close();
         };
+        const checkSession = () => {
+            signal.throwIfAborted();
+            if (stopped) throw stopped;
+        };
+        const checkAssisted = assistedWindows && createAssistedAccessCheck(() => linkedSolPages(page), { check: checkSession, signal });
         const check = async () => {
-            signal.throwIfAborted();
-            if (stopped) throw stopped;
-            for (const candidate of await linkedSolPages(page)) {
-                const restriction = await portalRestriction(candidate);
-                if (restriction) { stop(restriction); break; }
-            }
-            if (stopped) throw stopped;
-            signal.throwIfAborted();
+            checkSession();
+            const restriction = checkAssisted && sent ? await checkAssisted()
+                : await portalAccessRestriction(await linkedSolPages(page), Boolean(run && sent && phase === 'Autenticación SOL'));
+            if (restriction) stop(restriction);
+            checkSession();
         };
         const onResponse = response => {
             if (isOfficialSunat(response.url()) && ['document', 'xhr', 'fetch'].includes(response.request().resourceType())
@@ -200,7 +225,7 @@ export async function withPilotSol(backend, ruc, signal, run, { deferFicha = fal
         };
         try {
             signal.throwIfAborted();
-            page = await openOfficialAccess(context, onResponse);
+            page = await openOfficialAccess(context, onResponse, { onAccessPage: bootstrap.observe });
             monitor(page, false);
             timer = setInterval(async () => {
                 if (inspection || stopped) return;
@@ -209,7 +234,8 @@ export async function withPilotSol(backend, ruc, signal, run, { deferFicha = fal
                 finally { inspection = false; }
             }, 350);
             const login = await findLoginFrame(page, check, signal);
-            diagnostic({ etapa: 'formulario_acceso', contexto: login.parentFrame() ? 'marco' : 'pagina' });
+            diagnostic({ etapa: 'formulario_acceso', contexto: login.parentFrame() ? 'marco' : 'pagina',
+                ...await accessFormState(login, loginFields) });
             const credential = await backendRequest(backend, signal, { ruc });
             trace = await observeAccessForm(page, login, loginFields, () => { if (!run) sent = manualClicked = true; });
             const activate = run ? undefined : async () => {
@@ -221,7 +247,9 @@ export async function withPilotSol(backend, ruc, signal, run, { deferFicha = fal
                 }
                 if (!manualClicked) throw new LabError('Autenticación SOL: no se observó el clic manual autorizado.');
             };
-            await submitVerifiedForm(login, [ruc, credential.usuario, credential.password], check, () => {
+            await submitVerifiedForm(login, [ruc, credential.usuario, credential.password], check, async () => {
+                diagnostic({ etapa: 'control_acceso_listo', ...await accessFormState(login, loginFields) });
+                bootstrap.markActivation();
                 trace.arm();
                 if (run) sent = true;
             }, activate, trace.arm);
@@ -229,6 +257,7 @@ export async function withPilotSol(backend, ruc, signal, run, { deferFicha = fal
             const session = await waitForPilotMenu(page, ruc, check, signal);
             diagnostic({ etapa: 'transporte_acceso', modo: run ? 'automatico' : 'manual', ...trace.finish() });
             trace = undefined;
+            diagnostic({ etapa: 'carga_acceso', ...bootstrap.finish() });
             if (!run) return { estado: 'menu_autenticado', modo: 'manual' };
             phase = 'Navegación de Ficha RUC';
             await check();
@@ -245,7 +274,8 @@ export async function withPilotSol(backend, ruc, signal, run, { deferFicha = fal
                     throw new LabError('La sesión de la empresa dejó de mostrar el menú autenticado.');
                 }
             };
-            const result = await run({ browser, context, page: session.page, ficha, check: checkDocumentSession, diagnostic, verifyFicha,
+            const result = await run({ browser, context, page: session.page, ficha, check: checkDocumentSession,
+                checkFicha: () => checkPilotFichaSession(session, check), diagnostic, verifyFicha,
                 setPhase: value => { phase = value; } });
             await check();
             return result;
@@ -264,6 +294,8 @@ export async function withPilotSol(backend, ruc, signal, run, { deferFicha = fal
             throw new LabError(phase + ': la sesión se interrumpió o cambió un control esperado.');
         } finally {
             if (trace) diagnostic({ etapa: 'transporte_acceso', modo: run ? 'automatico' : 'manual', ...trace.finish() });
+            const load = bootstrap.finish();
+            if (load) diagnostic({ etapa: 'carga_acceso', ...load });
             clearInterval(timer);
             signal.removeEventListener('abort', close);
         }

@@ -1,10 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { maximizeWindow, withBrowser } from './browser.mjs';
 import { openOfficialFichaRuc, readOfficialRuc } from './ficha-ruc.mjs';
-import { isOfficialSunat, officialSessionStatus, openOfficialAccess, solSurfaceKind } from './navigation.mjs';
+import { isOfficialSunat, linkedSolPages, officialSessionStatus, openOfficialAccess, solSurfaceKind } from './navigation.mjs';
 import { LabError } from './session.mjs';
 import { menuOrigin } from './sol-catalog.mjs';
-import { portalRestriction } from './sol-restrictions.mjs';
+import { createAssistedAccessCheck, portalAccessRestriction } from './sol-restrictions.mjs';
 
 
 export class SolSession {
@@ -73,7 +73,8 @@ export class SolSession {
     }
 }
 
-export async function withOfficialSession(run, { expectedRuc, onIntervention, timeout, onManualEntry } = {}) {
+export async function withOfficialSession(run, { expectedRuc, onIntervention, timeout, onManualEntry,
+    allowContactDeferral = Boolean(expectedRuc), assistedWindows = false } = {}) {
     return withBrowser(false, async (browser, context) => {
         const diagnostic = data => console.error('[SOL] ' + JSON.stringify(data));
         let transportError;
@@ -88,16 +89,27 @@ export async function withOfficialSession(run, { expectedRuc, onIntervention, ti
         const page = await openOfficialAccess(context, onResponse, { onManualEntry, diagnostic });
         await maximizeWindow(page);
         const session = new SolSession(context, page, expectedRuc);
-        const checkAccess = async () => {
+        const checkTransport = () => {
             if (transportError) throw new LabError('SUNAT devolvió HTTP ' + transportError + ' durante el acceso SOL.');
-            const restriction = await portalRestriction(page);
+        };
+        const checkAssisted = assistedWindows && createAssistedAccessCheck(() => linkedSolPages(page), { check: checkTransport });
+        const checkAccess = async () => {
+            checkTransport();
+            const restriction = checkAssisted ? await checkAssisted() : await portalAccessRestriction([page], allowContactDeferral);
             if (restriction) throw new LabError('SOL detuvo el acceso por ' + restriction + '.');
+            checkTransport();
         };
         await session.waitForAccess({ onIntervention, timeout, check: checkAccess });
         await checkAccess();
         watchingAccess = false;
-        const ficha = expectedRuc ? await session.verifyCompany() : null;
+        const checkFichaAccess = checkAssisted ? async () => {
+            await checkAccess();
+            if (page.isClosed() || !onOrigin(page.url(), menuOrigin) || (await officialSessionStatus(page)).loginVisible) {
+                throw new LabError('La sesión SOL dejó de estar disponible para Ficha RUC.');
+            }
+        } : undefined;
+        const ficha = expectedRuc ? await session.verifyCompany({ check: checkFichaAccess }) : null;
         if (ficha) await session.assertCompany();
-        return run({ browser, context, page, ficha, session });
+        return run({ browser, context, page, ficha, session, checkFichaAccess });
     });
 }

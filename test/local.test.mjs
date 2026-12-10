@@ -3,31 +3,32 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withBrowser } from '../src/browser.mjs';
 import { downloadFichaRuc, validateFichaRuc } from '../src/download.mjs';
 import { downloadOfficialFichaRuc } from '../src/ficha-ruc.mjs';
-import { collectCompany, executePilot, prepareLocalPilot } from '../src/pilot.mjs';
-import { SolAccessError } from '../src/pilot-sol.mjs';
+import { collectCivilStatus, collectCompany, executePilot, prepareLocalPilot } from '../src/pilot.mjs';
+import { checkPilotFichaSession, portalRestriction, SolAccessError } from '../src/pilot-sol.mjs';
 import { publishExpediente } from '../src/project-delivery.mjs';
-import { clickControl, FICHA_MENU, inspectPortal, isOfficialSunat, officialSessionStatus, openPortal } from '../src/navigation.mjs';
-import { testEntry } from '../src/session.mjs';
+import { clickControl, FICHA_MENU, inspectPortal, isOfficialSunat, linkedSolPages, officialSessionStatus, openPortal } from '../src/navigation.mjs';
+import { LabError, testEntry } from '../src/session.mjs';
 import { SolSession } from '../src/sol-session.mjs';
 
 const ruc = '20000000000';
 const differentRuc = '20000000001';
 
-function fixturePdf(heading = 'Reporte de Ficha RUC', extraLines = [], certified = false) {
+function fixturePdf(heading = 'Reporte de Ficha RUC', extraLines = [], certified = false, fixedWidth = false) {
     const lines = [heading, ...(certified ? ['SOCIEDAD DE PRUEBA', ruc] : ['RUC: ' + ruc]),
         'Informacion General del Contribuyente', differentRuc, ...extraLines];
-    const stream = 'BT /F1 14 Tf 50 740 Td (' + lines.join(') Tj 0 -24 Td (') + ') Tj ET';
+    const stream = 'BT /F1 ' + (fixedWidth ? '7' : '14') + ' Tf 50 740 Td ('
+        + lines.join(fixedWidth ? ') Tj 0 -11 Td (' : ') Tj 0 -24 Td (') + ') Tj ET';
     const objects = [
         '<< /Type /Catalog /Pages 2 0 R >>',
         '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
         '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
-        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        '<< /Type /Font /Subtype /Type1 /BaseFont /' + (fixedWidth ? 'Courier' : 'Helvetica') + ' >>',
         '<< /Length ' + stream.length + ' >>\nstream\n' + stream + '\nendstream',
     ];
     let pdf = '%PDF-1.4\n';
@@ -38,6 +39,15 @@ function fixturePdf(heading = 'Reporte de Ficha RUC', extraLines = [], certified
     }
     return Buffer.from(pdf + 'xref\n0 6\n' + offsets.join('')
         + 'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + pdf.length + '\n%%EOF\n');
+}
+
+function certifiedPartnersPdf() {
+    const row = (...columns) => columns.reduce((line, [start, value]) => line.padEnd(start) + value, '');
+    const header = row([4, 'Tipo y Nro.Doc.'], [25, 'Apellidos y Nombres'], [57, 'Vinculo'], [86, 'Fecha Desde']);
+    const person = (name, birth, dni) => [header, row([25, name], [57, 'SOCIO'], [75, birth], [91, '02/01/2020']),
+        '    DOC. NACIONAL', '    DE IDENTIDAD -', '        ' + dni];
+    return fixturePdf(undefined, ['Otras Personas Vinculadas', ...person('PERSONA PRIMERA', '08/03/1990', '00000001'),
+        ...person('PERSONA SEGUNDA', '09/04/1991', '00000002'), 'Establecimientos Anexos'], true, true);
 }
 
 async function tempDir(t) {
@@ -178,6 +188,94 @@ test('el piloto publica y reanuda un expediente con el original y las consultas 
     });
     const resumed = await executePilot({ ...options, collect: () => assert.fail('No debe repetir el expediente') });
     assert.equal(resumed.empresas[0].estado, 'completada_en_ejecucion_anterior');
+});
+
+test('la evidencia individual alimenta solo el estado civil y conserva los pendientes', async t => {
+    const output = await tempDir(t);
+    const template = join(output, 'plantilla.xlsx');
+    fixtureTemplate(template);
+    const original = join(output, 'ficha-ruc.pdf');
+    const pdf = certifiedPartnersPdf();
+    await writeFile(original, pdf);
+    const evidence = join(output, 't-registro-estado-civil.json');
+    const sha256 = createHash('sha256').update(pdf).digest('hex');
+    const first = { documento: '00000001', nombre: 'PERSONA PRIMERA', fechaNacimiento: '1990-03-08',
+        via: 'registro_individual', campos: { estadoCivil: 'CASADO', telefono: '999000001' } };
+    const second = { documento: '00000002', nombre: 'PERSONA SEGUNDA', fechaNacimiento: '1991-04-09',
+        via: 'registro_individual', campos: { estadoCivil: 'NO INFORMADO' } };
+    await writeFile(evidence, JSON.stringify({ ruc, fichaSha256: sha256, consultas: [first, second] }));
+    const signal = new AbortController().signal;
+    const result = await collectCivilStatus(output, ruc, signal, async () => ({ detalle: 'Consulta sin resultado' }));
+    assert.equal(result.estado, 'pendiente_de_verificacion');
+    assert.equal(result.pendientes, 1);
+    const saved = JSON.parse(await readFile(evidence, 'utf8'));
+    assert.deepEqual(saved.consultas, [{ ...first, campos: { estadoCivil: 'CASADO' } }]);
+    const report = join(output, 'expediente');
+    await collectCompany(report, ruc, template, null, signal, {}, { civilStatus: evidence, extraOriginals: [original] });
+    const pending = await readFile(join(report, 'pendientes.md'), 'utf8');
+    assert.match(pending, /K Estado civil\. Pendiente de verificación en T-Registro/);
+    assert.doesNotMatch(pending, /TR5|FV 3800|FV 1605|FV 710/);
+    python([
+        'import sys', 'from openpyxl import load_workbook', 's = load_workbook(sys.argv[1]).active',
+        'assert s["K7"].value == "CASADO" and s["K8"].value is None and s["I7"].value is None',
+    ], join(report, 'beneficiario-final.xlsx'));
+    await writeFile(evidence, JSON.stringify({ ...saved, fichaSha256: 'a'.repeat(64) }));
+    await assert.rejects(collectCompany(report, ruc, template, null, signal, {}, { civilStatus: evidence }), /SHA-256 de la Ficha RUC/);
+});
+
+test('el CLI individual acepta una autorización de 25 y reusa los archivos de ese RUC sin tocar el piloto', async t => {
+    const workspace = await tempDir(t);
+    await cp('src', join(workspace, 'src'), { recursive: true });
+    await cp('scraper.mjs', join(workspace, 'scraper.mjs'));
+    const configPath = join(workspace, 'operacion.json');
+    const template = join(workspace, 'plantilla.xlsx');
+    fixtureTemplate(template);
+    const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+    const templateHash = hash(await readFile(template));
+    const otherRucs = Array.from({ length: 24 }, (_, i) => String(20000000001 + i));
+    const empresas = [...otherRucs, ruc].map(ruc => ({ ruc, autorizada: true, referencia: 'Constancia de prueba' }));
+    const config = { backend: 'sin-backend', salida: 'entregas', plantilla: 'plantilla.xlsx', muestra: 'plantilla.xlsx', piloto: [],
+        empresas, excel: { aprobado: true, referencia: 'Aprobación de prueba', plantillaSha256: templateHash, muestraSha256: templateHash } };
+    await writeFile(configPath, JSON.stringify(config));
+    await writeFile(join(workspace, 'indice_sol.json'), JSON.stringify({ empresas: [...empresas, { ruc: '30000000000' }] }));
+    const archive = join(workspace, 'outputs', 'piloto-archivado');
+    const key = 'empresa-' + hash(ruc).slice(0, 16);
+    const folder = join(archive, key);
+    await mkdir(folder, { recursive: true });
+    const progress = '{"estado":"interrumpido"}\n';
+    await writeFile(join(archive, 'progreso.json'), progress);
+    const pdf = certifiedPartnersPdf();
+    const sha256 = hash(pdf);
+    await writeFile(join(folder, 'ficha-ruc.pdf'), pdf);
+    await writeFile(join(folder, 'normalizado.json'), JSON.stringify({ empresa: { ruc: { valor: ruc } }, fichaRuc: { sha256 } }));
+    const first = { documento: '00000001', nombre: 'PERSONA PRIMERA', fechaNacimiento: '1990-03-08',
+        via: 'registro_individual', campos: { estadoCivil: 'CASADO' } };
+    const second = { documento: '00000002', nombre: 'PERSONA SEGUNDA', fechaNacimiento: '1991-04-09',
+        via: 'busqueda_persona', campos: { estadoCivil: 'SOLTERA' } };
+    const originalEvidence = JSON.stringify({ ruc, fichaSha256: sha256, consultas: [first] });
+    await writeFile(join(folder, 't-registro-estado-civil.json'), originalEvidence);
+    await writeFile(join(folder, 't-registro-consultas.json'), JSON.stringify({ fichaSha256: sha256, consultas: [second] }));
+
+    const run = (mode, ...args) => spawnSync(process.execPath,
+        ['scraper.mjs', '--procesar-sol', mode, '--config', configPath, ...args], { cwd: workspace, encoding: 'utf8', timeout: 15_000 });
+    assert.match(run('--validar-ficha').stderr, /exactamente tres empresas/);
+    assert.match(run('--validar-integral', '--ruc', ruc).stderr, /exactamente tres empresas/);
+    assert.match(run('--validar-ficha', '--ruc', '30000000000').stderr, /autorización documentada y única/);
+    const ficha = run('--validar-ficha', '--ruc', ruc);
+    assert.equal(ficha.status, 0, ficha.stderr);
+    const original = JSON.parse(ficha.stdout);
+    assert.equal(original.estado, 'ficha_archivada');
+    assert.ok(original.archivo.startsWith(join(workspace, 'outputs', 'individual-sol', key)));
+    assert.deepEqual(await readFile(original.archivo), pdf);
+    const civil = run('--estado-civil', '--ruc', ruc);
+    assert.equal(civil.status, 0, civil.stderr);
+    const evidence = JSON.parse(civil.stdout);
+    assert.equal(evidence.verificados, 2);
+    assert.equal(evidence.pendientes, 0);
+    assert.deepEqual(JSON.parse(await readFile(evidence.archivo, 'utf8')).consultas, [first, second]);
+    assert.deepEqual(await readdir(join(workspace, 'outputs', 'individual-sol')), [key]);
+    assert.equal(await readFile(join(archive, 'progreso.json'), 'utf8'), progress);
+    assert.equal(await readFile(join(folder, 't-registro-estado-civil.json'), 'utf8'), originalEvidence);
 });
 
 test('una interrupción de SOL permite publicar el parcial local y conserva el punto de reanudación', async t => {
@@ -343,5 +441,102 @@ test('el adaptador oficial usa los selectores observados y valida el aviso en un
         assert.deepEqual(await readFile(join(output, 'reutilizado', 'ficha-ruc.pdf')), pdf);
         assert.equal(downloadRequests, 2);
         assert.equal(await page.$eval('iframe', frame => frame.hidden), true);
+    });
+});
+
+test('el verificador del piloto permite la transición de Ficha RUC y conserva los bloqueos', async t => {
+    const output = await tempDir(t);
+    const pdf = fixturePdf();
+    const menuUrl = 'https://e-menu.sunat.gob.pe/';
+    const fichaUrl = 'https://ww1.sunat.gob.pe/ficha';
+    const noticeUrl = 'https://ww1.sunat.gob.pe/aviso';
+    const pdfUrl = 'https://ww1.sunat.gob.pe/original';
+    const loginUrl = 'https://api-seguridad.sunat.gob.pe/';
+    const foreignUrl = 'https://ww1.sunat.gob.pe.example/ficha';
+    const showFrame = 'document.querySelector("#menu").hidden=true;document.querySelector("iframe").src=';
+    const menu = action => '<div id="menu"><div id="divOpcionServicio2">Empresas</div><ul>'
+        + '<li id="nivel1_10"><span>Mi RUC y otros registros</span></li>'
+        + '<li id="nivel2_10_1"><span>Mis datos del RUC</span></li>'
+        + '<li id="nivel3_10_1_1"><span>RUC</span></li>'
+        + '<li id="nivel4_10_1_1_1"><span>Ficha RUC</span></li></ul></div><iframe></iframe>'
+        + '<script>document.querySelector("#nivel4_10_1_1_1").onclick=()=>{' + action + '};</script>';
+    const ficha = value => '<strong>FICHA RUC: ' + value + '</strong>'
+        + '<form action="/aviso"><input type="submit" value="Descargar Ficha RUC"></form>';
+    const cases = [
+        { name: 'menú oculto', action: showFrame + JSON.stringify(fichaUrl), surface: 'marco' },
+        { name: 'misma pestaña', action: 'location.href=' + JSON.stringify(fichaUrl), surface: 'pagina' },
+        { name: 'formulario de acceso en el aviso', action: showFrame + JSON.stringify(fichaUrl),
+            notice: '<iframe src="' + loginUrl + '"></iframe>', error: /volvió a mostrar el formulario/, reachesNotice: true },
+        { name: 'restricción de acceso', action: showFrame + JSON.stringify(fichaUrl),
+            extra: '<p>Acceso denegado</p>', error: /SOL detuvo la operación por autorización/ },
+        { name: 'RUC distinto', action: showFrame + JSON.stringify(fichaUrl),
+            heading: differentRuc, error: /cambió de empresa/ },
+        { name: 'origen incorrecto', action: showFrame + JSON.stringify(foreignUrl),
+            frameUrl: foreignUrl, error: /contexto y origen autorizados/ },
+    ];
+    await withBrowser(true, async (browser, context) => {
+        for (const [index, scenario] of cases.entries()) {
+            await t.test(scenario.name, async () => {
+                const page = await context.newPage();
+                try {
+                    let noticeRequests = 0;
+                    let pdfRequests = 0;
+                    await page.setRequestInterception(true);
+                    const html = body => ({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><body>' + body });
+                    page.on('request', request => {
+                        const url = request.url();
+                        if (url === menuUrl) return request.respond(html(menu(scenario.action)));
+                        if (url === fichaUrl || url === foreignUrl) {
+                            return request.respond(html(ficha(scenario.heading ?? ruc) + (scenario.extra ?? '')));
+                        }
+                        if (url === loginUrl) return request.respond(html('<input type="password">'));
+                        if (url === noticeUrl || url === noticeUrl + '?') {
+                            noticeRequests++;
+                            return request.respond(html('<div class="container"><h1>FICHA RUC ' + ruc + '</h1>'
+                                + '<p>AVISO IMPORTANTE</p><button id="btnAceptar" onclick="location.href=\'/original\'">Descargar</button></div>'
+                                + (scenario.notice ?? '')));
+                        }
+                        if (url === pdfUrl) {
+                            pdfRequests++;
+                            return request.respond({ contentType: 'application/pdf', body: pdf,
+                                headers: { 'Content-Disposition': 'attachment; filename="fixture.pdf"' } });
+                        }
+                        return request.abort();
+                    });
+                    await page.goto(menuUrl);
+                    const session = new SolSession(context, page, ruc);
+                    await session.waitForAccess();
+                    const check = () => checkPilotFichaSession(session, async () => {
+                        for (const candidate of await linkedSolPages(page)) {
+                            const restriction = await portalRestriction(candidate);
+                            if (restriction) throw new LabError('SOL detuvo la operación por ' + restriction + '.');
+                        }
+                    });
+                    const events = [];
+                    let frame;
+                    if (scenario.frameUrl) {
+                        await page.click('#nivel4_10_1_1_1');
+                        frame = await page.waitForFrame(frame => frame.url() === scenario.frameUrl);
+                    }
+                    const result = downloadOfficialFichaRuc(browser, context, page, output, frame, ruc, index + '.pdf',
+                        check, event => events.push(event));
+                    if (scenario.error) {
+                        await assert.rejects(result, scenario.error);
+                        assert.equal(noticeRequests, Number(Boolean(scenario.reachesNotice)));
+                        assert.equal(pdfRequests, 0);
+                    } else {
+                        const downloaded = await result;
+                        assert.equal(await session.status(), 'menu_no_confirmado');
+                        assert.equal(events.filter(event => event.control).length, 5);
+                        assert.equal(events.find(event => event.etapa === 'ficha_visible').contexto, scenario.surface);
+                        assert.deepEqual(await readFile(downloaded.path), pdf);
+                        assert.equal(noticeRequests, 1);
+                        assert.equal(pdfRequests, 1);
+                    }
+                } finally {
+                    await page.close();
+                }
+            });
+        }
     });
 });

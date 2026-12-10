@@ -22,14 +22,17 @@ const defaultTemplate = fileURLToPath(new URL('./INFORMACION BENEFICIARIO FINAL 
 const help = 'node scraper.mjs --check-browser | --explorar | --ficha-ruc | --t-registro | --todo\n'
     + 'Para un ambiente de pruebas autorizado, usa --url-pruebas <URL>.\n'
     + 'Para una sesión oficial autorizada, usa --explorar --sol-oficial o --ficha-ruc --sol-oficial.\n'
+    + 'node scraper.mjs --ficha-ruc --sol-oficial --avisos-manuales\n'
     + 'node scraper.mjs --t-registro --sol-oficial [--config <operacion-sol.json>] [--empresa <número> | --ruc <RUC>] [--ticket <ticket TR5>] [--entrada-manual]\n'
-    + 'node scraper.mjs --beneficiario-final [--plantilla <archivo.xlsx>] [--pdf-ficha <original.pdf>] [--solo-pdf]\n'
+    + 'node scraper.mjs --beneficiario-final [--plantilla <archivo.xlsx>] [--pdf-ficha <original.pdf>] [--solo-pdf] [--evidencia-estado-civil <archivo.json>]\n'
     + 'node scraper.mjs --auditar-declaraciones --pdf-ficha <original.pdf>\n'
     + 'node scraper.mjs --verificar-credenciales --backend <ruta> [--aprobacion <archivo.json>]\n'
     + 'node scraper.mjs --cobertura-credenciales --backend <ruta> [--autorizaciones <archivo.json>]\n'
     + 'node scraper.mjs --simular-importacion-sol --archivo <archivo.xlsx> --backend <ruta> [--autorizaciones <archivo.json>]\n'
     + 'node scraper.mjs --importar-credenciales-sol --archivo <archivo.xlsx> --backend <ruta> --autorizaciones <archivo.json> --confirmar-plan <id>\n'
     + 'node scraper.mjs --procesar-sol [--config <operacion-sol.json>] [--validar-ficha | --validar-integral [--ruc <RUC>] | --comparar-acceso | --inspeccionar-ficha | --publicar-parcial]\n'
+    + 'node scraper.mjs --procesar-sol [--validar-ficha | --estado-civil] --config <operacion-sol.json> --ruc <RUC autorizado>\n'
+    + 'node scraper.mjs --procesar-sol --validar-ficha --avisos-manuales --config <operacion-sol.json> --ruc <RUC autorizado>\n'
     + 'node scraper.mjs --procesar-sol --produccion [--config <operacion-sol.json>] [--tamano-lote <30|50>] [--minutos <n>] [--validar-reducido]\n'
     + 'node scraper.mjs --control-sol [--config <operacion-sol.json>]\n'
     + 'node scraper.mjs --piloto --plantilla <archivo.xlsx> --muestra <archivo.xlsx> --aprobacion <archivo.json> --backend <ruta> [--minutos 60]\n'
@@ -55,7 +58,7 @@ async function runBeneficiary(args) {
     const options = new Map();
     for (let index = 0; index < args.length; index += 2) {
         const [flag, value] = [args[index], args[index + 1]];
-        if (!['--plantilla', '--pdf-ficha'].includes(flag) || !value || options.has(flag)) {
+        if (!['--plantilla', '--pdf-ficha', '--evidencia-estado-civil'].includes(flag) || !value || options.has(flag)) {
             throw new LabError('Opciones inválidas para --beneficiario-final. Ejecuta --help.');
         }
         options.set(flag, resolve(value));
@@ -65,8 +68,11 @@ async function runBeneficiary(args) {
     await checkPdfTools();
     const original = options.get('--pdf-ficha');
     if (offline && !original) throw new LabError('--solo-pdf requiere --pdf-ficha con el original certificado.');
+    const civilStatus = options.get('--evidencia-estado-civil');
+    if (civilStatus && !offline) throw new LabError('--evidencia-estado-civil requiere --solo-pdf y --pdf-ficha.');
     const expectedRuc = original ? undefined : await readExpectedRuc();
-    const result = await collectIndividualCompany(template, beneficiaryOutput, { original, expectedRuc, offline, onIntervention: notifyAccess });
+    const result = await collectIndividualCompany(template, beneficiaryOutput,
+        { original, expectedRuc, offline, onIntervention: notifyAccess, civilStatus });
     console.log('Expediente generado:', result.folder);
     console.log('Consultas conciliadas:', result.consultasTRegistro, 'de', result.socios);
 }
@@ -148,7 +154,8 @@ async function main([mode, flag, url, ...rest]) {
             throw new LabError('Empresa confirmada. Los controles de consulta de FV 3800, 1605 y 710 aún requieren comprobación en SOL.');
         }, { expectedRuc: ruc, timeout: 12_000 });
     }
-    const official = flag === '--sol-oficial' && !url && ['--explorar', '--ficha-ruc'].includes(mode);
+    const assistedWindows = mode === '--ficha-ruc' && flag === '--sol-oficial' && url === '--avisos-manuales';
+    const official = flag === '--sol-oficial' && (!url || assistedWindows) && ['--explorar', '--ficha-ruc'].includes(mode);
     if (rest.length || (flag && !official && (flag !== '--url-pruebas' || !url))
         || !['--check-browser', '--explorar', '--ficha-ruc', '--todo'].includes(mode)
         || (mode === '--check-browser' && flag)) {
@@ -164,11 +171,12 @@ async function main([mode, flag, url, ...rest]) {
     }
     if (mode === '--ficha-ruc') await checkPdfTools();
     if (official) {
-        return withOfficialSession(async ({ browser, context, page }) => {
+        return withOfficialSession(async ({ browser, context, page, checkFichaAccess }) => {
             console.log('Menú autenticado detectado.');
-            if (mode === '--ficha-ruc') reportFicha(await downloadOfficialFichaRuc(browser, context, page, output));
+            if (mode === '--ficha-ruc') reportFicha(await downloadOfficialFichaRuc(browser, context, page, output,
+                undefined, undefined, undefined, checkFichaAccess));
             else console.log(await inspectPortal(context, new URL(page.url()).origin));
-        }, { onIntervention: notifyAccess });
+        }, { onIntervention: notifyAccess, allowContactDeferral: mode === '--ficha-ruc', assistedWindows });
     }
     const entry = url ? testEntry(url) : null;
     await withBrowser(false, async (browser, context) => {

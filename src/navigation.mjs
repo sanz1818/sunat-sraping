@@ -83,7 +83,7 @@ export async function openPortal(context, entry, onResponse) {
     return page;
 }
 
-export async function openOfficialAccess(context, onResponse, { onManualEntry, diagnostic = () => {}, timeout } = {}) {
+export async function openOfficialAccess(context, onResponse, { onManualEntry, onAccessPage, diagnostic = () => {}, timeout } = {}) {
     const page = await openPortal(context, null, onResponse);
     const observed = new Set();
     const children = new Set();
@@ -91,6 +91,7 @@ export async function openOfficialAccess(context, onResponse, { onManualEntry, d
     const observe = child => {
         if (observed.has(child)) return;
         observed.add(child);
+        onAccessPage?.(child);
         child.on('response', response => {
             if (response.request().resourceType() === 'document' && isOfficialSunat(response.url())
                 && [401, 403, 429, 502, 503].includes(response.status())) failedStatus ??= response.status();

@@ -25,6 +25,7 @@ const hash = input => createHash('sha256').update(input).digest('hex');
 const companyKey = ruc => 'empresa-' + hash(ruc).slice(0, 16);
 const digest = async path => hash(await readFile(path));
 const documents = ['ficha-ruc.pdf', 'beneficiario-final.xlsx', 'pendientes.md', 'normalizado.json', 't-registro-consultas.json'];
+const civilStatusFile = 't-registro-estado-civil.json';
 const rucPattern = /^\d{11}$/;
 
 async function optionalRead(path) {
@@ -85,17 +86,20 @@ export function parseProductionBatchSize(value = 30) {
     return Number(value);
 }
 
-async function previousRuns(ruc) {
+async function previousRuns(ruc, includeCivilStatus = false) {
     const company = join(root, 'descargas', 'beneficiario-final', companyKey(ruc));
     const entries = await readdir(company, { withFileTypes: true }).catch(error => {
         if (error.code !== 'ENOENT') throw error;
         return [];
     });
-    return entries.filter(entry => entry.isDirectory() && entry.name.startsWith('consulta-'))
+    return entries.filter(entry => entry.isDirectory() && (entry.name.startsWith('consulta-')
+        || (includeCivilStatus && entry.name.startsWith('estado-civil-'))))
         .map(entry => join(company, entry.name));
 }
 
-async function reuseOriginal(folder, archives, ruc, signal, tracker, { emissionDate, extraOriginals = [] } = {}) {
+async function reuseOriginal(folder, archives, ruc, signal, tracker, {
+    emissionDate, extraOriginals = [], allowUnindexedArchives = false,
+} = {}) {
     signal.throwIfAborted();
     const target = join(folder, 'ficha-ruc.pdf');
     const eligible = async path => {
@@ -113,6 +117,10 @@ async function reuseOriginal(folder, archives, ruc, signal, tracker, { emissionD
     const sources = [...extraOriginals.map(path => ({ path }))];
     for (const archive of archives) {
         const previous = await optionalJson(join(archive, 'normalizado.json'));
+        if (allowUnindexedArchives && !previous) {
+            sources.push({ path: join(archive, 'ficha-ruc.pdf') });
+            continue;
+        }
         if (previous?.empresa?.ruc?.valor !== ruc || !previous.fichaRuc?.sha256) continue;
         sources.push({ path: join(archive, 'ficha-ruc.pdf'), sha256: previous.fichaRuc.sha256 });
     }
@@ -144,7 +152,8 @@ async function copyOriginal(source, target, ruc, sha256, signal) {
 
 async function prepareOriginal(folder, archives, ruc, sol, signal, tracker, options) {
     const reused = await reuseOriginal(folder, archives, ruc, signal, tracker, options);
-    await sol?.check();
+    const checkFicha = sol?.checkFicha ?? sol?.check;
+    await (sol?.ficha ? checkFicha : sol?.check)?.();
     if (reused) return { sha256: reused };
     if (!sol) throw new LabError('No se encontró un PDF original válido para la empresa.');
     let result;
@@ -152,7 +161,7 @@ async function prepareOriginal(folder, archives, ruc, sol, signal, tracker, opti
     sol.diagnostic?.({ etapa: 'descarga_ficha' });
     try {
         result = await downloadOfficialFichaRuc(sol.browser, sol.context, sol.page, folder, sol.ficha, ruc,
-            'ficha-ruc.pdf', sol.check, sol.diagnostic);
+            'ficha-ruc.pdf', checkFicha, sol.diagnostic);
     } catch (error) {
         if (error instanceof MenuRouteError) throw error;
         if (error instanceof LabError && !error.message.startsWith('Descarga de Ficha RUC:')) {
@@ -180,24 +189,92 @@ function readMatchingEvidence(data, queries) {
     return selected;
 }
 
-async function storedQueries(folder, archives, ruc, sha256, data) {
+async function storedQueries(folder, archives, ruc, sha256, data, select = readMatchingEvidence) {
     const local = await optionalJson(join(folder, 't-registro-consultas.json'));
-    const queries = readMatchingEvidence(data, local?.fichaSha256 === sha256 ? local.consultas : []);
+    const queries = select(data, local?.fichaSha256 === sha256 ? local.consultas ?? [] : []);
     for (const archive of archives) {
         const baseline = await optionalJson(join(archive, 'normalizado.json'));
         if (baseline?.empresa?.ruc?.valor !== ruc || baseline?.fichaRuc?.sha256 !== sha256) continue;
         const archived = await optionalJson(join(archive, 't-registro-consultas.json'));
         if (archived?.fichaSha256 && archived.fichaSha256 !== sha256) continue;
-        for (const query of readMatchingEvidence(data, archived?.consultas)) {
+        for (const query of select(data, archived?.consultas ?? [])) {
             if (!queries.some(item => item.documento === query.documento)) queries.push(query);
         }
     }
     return queries;
 }
 
+function civilStatusQueries(data, queries) {
+    return readMatchingEvidence(data, queries.filter(query => query && typeof query === 'object').map(({ documento, fechaNacimiento, nombre, via, campos }) => {
+        const value = typeof campos?.estadoCivil === 'string' ? campos.estadoCivil.trim() : '';
+        const status = value.normalize('NFD').replace(/\p{M}/gu, '').replace(/\s+/g, ' ').toUpperCase();
+        return {
+            documento, fechaNacimiento, nombre, via,
+            campos: /^(?:(?:SOLTER|CASAD|VIUD|DIVORCIAD|SEPARAD)(?:O|A|O ?\(A\)|O\/A)|CONVIVIENTE|UNION DE HECHO)$/.test(status)
+                ? { estadoCivil: value } : {},
+        };
+    }).filter(query => query.campos.estadoCivil));
+}
+
+async function readCivilStatus(path, ruc, sha256, data) {
+    const evidence = await optionalJson(path);
+    if (!evidence || evidence.ruc !== ruc || evidence.fichaSha256 !== sha256 || !Array.isArray(evidence.consultas)) {
+        throw new LabError('La evidencia de estado civil no corresponde al RUC y al SHA-256 de la Ficha RUC.');
+    }
+    return civilStatusQueries(data, evidence.consultas);
+}
+
+export async function collectCivilStatus(folder, ruc, signal, withSession, extraArchives = []) {
+    const original = join(folder, 'ficha-ruc.pdf');
+    const sha256 = await validateFichaRuc(original, ruc, signal).catch(error => {
+        if (error.code === 'ENOENT') throw new LabError('Primero guarda la Ficha RUC de esta empresa con --validar-ficha.');
+        throw error;
+    });
+    const data = extractCertifiedFicha(await readFichaPdf(original, signal), { parcial: true });
+    if (data.empresa.ruc.valor !== ruc) throw new LabError('La Ficha RUC no identifica a la empresa seleccionada.');
+    const path = join(folder, civilStatusFile);
+    const previous = await optionalJson(path);
+    const local = previous?.ruc === ruc && previous.fichaSha256 === sha256 && Array.isArray(previous.consultas)
+        ? previous.consultas : [];
+    const archives = [...await previousRuns(ruc, true), ...extraArchives];
+    const archived = await storedQueries(folder, archives, ruc, sha256, data, civilStatusQueries);
+    const sidecars = [];
+    for (const archive of extraArchives) {
+        const evidence = await optionalJson(join(archive, civilStatusFile));
+        if (evidence?.ruc === ruc && evidence.fichaSha256 === sha256 && Array.isArray(evidence.consultas)) {
+            sidecars.push(...evidence.consultas);
+        }
+    }
+    const queries = civilStatusQueries(data, [...local, ...sidecars, ...archived]);
+    const { filas } = prepareBeneficiario(data);
+    const identificacionPendiente = data.incidencias.some(item => item.seccion === 'Otras Personas Vinculadas');
+    const pending = filas.filter(row => row.B === 'DNI' && row.E && !queries.some(query => query.documento === row.C));
+    const report = motivo => {
+        const pendientes = filas.length - queries.length;
+        return { estado: pendientes || identificacionPendiente ? 'pendiente_de_verificacion' : 'estado_civil_verificado',
+            archivo: path, fichaSha256: sha256, verificados: queries.length, pendientes, identificacionPendiente, ...(motivo && { motivo }) };
+    };
+    const persist = motivo => saveJson(path, { ruc, ...report(motivo), consultas: queries });
+    await persist();
+    let pendingSource;
+    if (pending.length) {
+        pendingSource = await withSession(sol => {
+            sol.setPhase('Consulta de T-Registro');
+            return consultTRegistro(sol.page, pending, sol.check, async query => {
+                applyTRegistroConsultations(data, [query]);
+                queries.push(...civilStatusQueries(data, [query]));
+                await persist();
+            }, { diagnostic: sol.diagnostic, searchPerson: true, soloEstadoCivil: true });
+        });
+    }
+    await persist(pendingSource?.detalle);
+    return report(pendingSource?.detalle);
+}
+
 export async function collectCompany(folder, ruc, template, sol, signal, tracker, options) {
     const critical = async () => { signal.throwIfAborted(); await sol?.check(); };
-    await critical();
+    signal.throwIfAborted();
+    await (sol?.ficha ? sol.checkFicha ?? sol.check : sol?.check)?.();
     if (sol?.ficha && await readOfficialRuc(sol.ficha) !== ruc) throw new LabError('El RUC de la ficha no coincide con la autorización de la empresa.');
     const snapshot = sol?.ficha ? await readOfficialFichaRuc(sol.ficha) : null;
     if (snapshot && (snapshot.rucs.length !== 1 || snapshot.rucs[0] !== ruc)) {
@@ -214,7 +291,9 @@ export async function collectCompany(folder, ruc, template, sol, signal, tracker
         if (data.empresa.ruc.valor !== ruc) throw new LabError('La extracción del PDF no coincide con el RUC autorizado.');
     }
     const evidencePath = join(folder, 't-registro-consultas.json');
-    const queries = await storedQueries(folder, archives, ruc, sha256, data);
+    const civilStatus = options?.civilStatus;
+    const queries = civilStatus ? await readCivilStatus(civilStatus, ruc, sha256, data)
+        : await storedQueries(folder, archives, ruc, sha256, data);
     const persist = () => saveJson(evidencePath, { fichaSha256: sha256, consultas: queries });
     await persist();
     const { filas } = prepareBeneficiario(data);
@@ -240,7 +319,13 @@ export async function collectCompany(folder, ruc, template, sol, signal, tracker
     await critical();
     data = applyTRegistroConsultations(data, queries);
     const payload = prepareBeneficiario(data);
-    const sources = [{
+    const sources = civilStatus ? [{
+        fuente: 'T-Registro',
+        estado: payload.filas.every(row => row.K) && !data.incidencias.some(item => item.seccion === 'Otras Personas Vinculadas')
+            ? 'estado_civil_verificado' : 'pendiente_de_verificacion',
+        detalle: 'Estados civiles verificados: ' + queries.length + ' de ' + filas.length
+            + '. La columna K queda en blanco cuando el estado civil está pendiente de verificación.',
+    }] : [{
         fuente: 'T-Registro',
         estado: pendingSource?.estado ?? (queries.length ? 'identificacion_verificada' : 'sin_evidencia_conciliada'),
         detalle: 'Consultas conciliadas por documento, nacimiento y nombre: ' + queries.length + ' de ' + filas.length
@@ -256,18 +341,18 @@ export async function collectCompany(folder, ruc, template, sol, signal, tracker
     if (pendingSource) tracker.pendienteTRegistro = pendingSource.estado;
 }
 
-export async function collectIndividualCompany(template, output, { original, expectedRuc, offline, onIntervention }) {
+export async function collectIndividualCompany(template, output, { original, expectedRuc, offline, onIntervention, civilStatus }) {
     const ruc = original ? extractCertifiedFicha(await readFichaPdf(original), { parcial: true }).empresa.ruc.valor : expectedRuc;
     if (original) await validateFichaRuc(original, ruc);
     const company = join(output, companyKey(ruc));
-    const folder = join(company, 'consulta-' + randomUUID());
+    const folder = join(company, (civilStatus ? 'estado-civil-' : 'consulta-') + randomUUID());
     const run = async sol => {
         await mkdir(company, { recursive: true });
         const staging = await mkdtemp(join(company, '.consulta-'));
         const tracker = {};
         try {
             await collectCompany(staging, ruc, template, sol, new AbortController().signal, tracker,
-                { extraOriginals: original ? [original] : [] });
+                { extraOriginals: original ? [original] : [], civilStatus });
             await rename(staging, folder);
         } finally {
             await rm(staging, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });
@@ -530,6 +615,28 @@ export function operationCompanies(index, config) {
     return { ...plan, pilotRucs };
 }
 
+function individualCompany(index, config, ruc) {
+    const companies = Array.isArray(config.empresas) ? config.empresas.filter(company => company?.ruc === ruc) : [];
+    if (!rucPattern.test(ruc) || companies.length !== 1 || companies[0].autorizada !== true
+        || typeof companies[0].referencia !== 'string' || !companies[0].referencia.trim()) {
+        throw new LabError('El RUC seleccionado requiere una autorización documentada y única en la configuración operativa.');
+    }
+    return resolveCompanies(index, { empresas: companies }, false);
+}
+
+async function individualArchives(ruc) {
+    const outputs = join(root, 'outputs');
+    const entries = await readdir(outputs, { withFileTypes: true }).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return [];
+    });
+    return entries.filter(entry => entry.isDirectory() && /^(?:piloto|lote|validacion-integral|produccion)-/.test(entry.name))
+        .flatMap(entry => {
+            const company = join(outputs, entry.name, companyKey(ruc));
+            return [company, join(company, 'parcial')];
+        });
+}
+
 async function projectRows(index, rucs, pilotRucs, coverage, destinations, templateHash, output) {
     const authorized = new Set(rucs);
     const pilots = new Set(pilotRucs);
@@ -663,14 +770,16 @@ async function runProduction({ backend, coverage, index, rucs, output, template,
 }
 
 export async function runOperation(args, controlOnly = false) {
-    const modes = args.filter(arg => ['--validar-ficha', '--publicar-parcial', '--validar-integral', '--comparar-acceso', '--inspeccionar-ficha', '--produccion'].includes(arg));
+    const modes = args.filter(arg => ['--validar-ficha', '--estado-civil', '--publicar-parcial', '--validar-integral', '--comparar-acceso', '--inspeccionar-ficha', '--produccion'].includes(arg));
     if (modes.length > 1 || (controlOnly && modes.length)) throw new LabError('Opciones de operación incompatibles.');
     const [mode] = modes;
     const reduced = args.filter(arg => arg === '--validar-reducido').length;
     if (reduced > 1 || (reduced && mode !== '--produccion')) throw new LabError('--validar-reducido requiere --produccion.');
+    const assistedWindows = args.filter(arg => arg === '--avisos-manuales').length;
+    if (assistedWindows > 1 || (assistedWindows && mode !== '--validar-ficha')) throw new LabError('--avisos-manuales requiere --validar-ficha.');
     const allowed = mode === '--produccion' ? ['--config', '--tamano-lote', '--minutos']
-        : mode === '--validar-integral' ? ['--config', '--ruc'] : ['--config'];
-    const options = parseOptions(args.filter(arg => arg !== mode && arg !== '--validar-reducido'), allowed);
+        : ['--validar-integral', '--validar-ficha', '--estado-civil'].includes(mode) ? ['--config', '--ruc'] : ['--config'];
+    const options = parseOptions(args.filter(arg => arg !== mode && arg !== '--validar-reducido' && arg !== '--avisos-manuales'), allowed);
     const defaultPath = process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'SUNAT-Documentos', 'operacion-sol.json');
     const configPath = options.get('--config') ?? defaultPath;
     if (!configPath) throw new LabError('Indica la configuración local con --config.');
@@ -687,8 +796,9 @@ export async function runOperation(args, controlOnly = false) {
     const output = resolve(dirname(file), salida);
     const minutes = parsePilotMinutes(options.get('--minutos') ?? config.minutos);
     const index = await optionalJson(join(root, 'indice_sol.json'));
-    const { rucs, pilotRucs = [], unique, duplicates } = mode === '--produccion'
-        ? resolveCompanies(index, config, false) : operationCompanies(index, config);
+    const individualRuc = ['--validar-ficha', '--estado-civil'].includes(mode) ? options.get('--ruc') : undefined;
+    const { rucs, pilotRucs = [], unique, duplicates } = individualRuc ? individualCompany(index, config, individualRuc)
+        : mode === '--produccion' ? resolveCompanies(index, config, false) : operationCompanies(index, config);
     await checkTemplate(template);
     await checkTemplate(sample);
     const [templateHash, sampleHash] = await Promise.all([digest(template), digest(sample)]);
@@ -751,9 +861,9 @@ export async function runOperation(args, controlOnly = false) {
                 ficha: done.ficha, socios: done.socios, tRegistro: done.pendienteTRegistro ?? 'consulta_finalizada',
                 consultasConciliadas: done.consultasTRegistro };
         }
-        if (mode === '--validar-ficha') {
-            const ruc = pilotRucs[0];
-            const folder = join(pilotOutput, companyKey(ruc));
+        if (mode === '--validar-ficha' || mode === '--estado-civil') {
+            const ruc = individualRuc ?? pilotRucs[0];
+            const folder = join(individualRuc ? join(root, 'outputs', 'individual-sol') : pilotOutput, companyKey(ruc));
             const file = join(folder, 'ficha-ruc.pdf');
             await checkPdfTools();
             const controller = new AbortController();
@@ -762,17 +872,29 @@ export async function runOperation(args, controlOnly = false) {
                 Math.min(minutes, 4) * 60_000);
             process.on('SIGINT', stop);
             try {
+                const extraArchives = individualRuc ? await individualArchives(ruc) : [];
+                if (mode === '--estado-civil') {
+                    return await collectCivilStatus(folder, ruc, controller.signal, async run => {
+                        await verifyCredentialStorage(backend, [ruc], controller.signal);
+                        return withPilotSol(backend, ruc, controller.signal, run);
+                    }, extraArchives);
+                }
                 const tracker = {};
-                const archives = await previousRuns(ruc);
-                const existing = await reuseOriginal(folder, archives, ruc, controller.signal, tracker);
+                const archives = [...await previousRuns(ruc, Boolean(individualRuc)), ...extraArchives];
+                const reuseOptions = { allowUnindexedArchives: Boolean(individualRuc) };
+                const existing = await reuseOriginal(folder, archives, ruc, controller.signal, tracker, reuseOptions);
                 if (existing) return { estado: tracker.ficha === 'reanudada' ? 'ficha_existente_verificada' : 'ficha_archivada',
                     archivo: file, sha256: existing, rucCoincide: true };
-                const coverage = await readCredentialCoverage(backend, [ruc]);
-                if (coverage.filter(record => record.ruc === ruc && record.activo === true).length !== 1) {
-                    throw new LabError('La primera empresa autorizada del piloto carece de credencial SOL activa y única.');
+                if (individualRuc) await verifyCredentialStorage(backend, [ruc], controller.signal);
+                else {
+                    const coverage = await readCredentialCoverage(backend, [ruc]);
+                    if (coverage.filter(record => record.ruc === ruc && record.activo === true).length !== 1) {
+                        throw new LabError('La empresa seleccionada del piloto carece de credencial SOL activa y única.');
+                    }
                 }
                 const { sha256 } = await withPilotSol(backend, ruc, controller.signal, sol =>
-                    prepareOriginal(folder, archives, ruc, sol, controller.signal, tracker));
+                    prepareOriginal(folder, archives, ruc, sol, controller.signal, tracker, reuseOptions),
+                { deferFicha: Boolean(individualRuc), assistedWindows: Boolean(assistedWindows) });
                 return { estado: 'ficha_' + tracker.ficha, archivo: file, sha256, rucCoincide: true };
             } finally {
                 clearTimeout(timer);

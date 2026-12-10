@@ -138,13 +138,22 @@ export async function readOfficialFichaRuc(ficha) {
 
 export async function downloadOfficialFichaRuc(browser, context, page, output, existingFrame, expected, filename, check, diagnostic) {
     const ficha = existingFrame ?? await openOfficialFichaRuc(page, { check, diagnostic });
-    if (!onOrigin(ficha.url(), fichaOrigin)) throw new LabError('Descarga de Ficha RUC: origen no autorizado.');
+    const confirmSurface = async () => {
+        await check?.();
+        const documentPage = ficha.page();
+        const linked = await linkedSolPages(page);
+        if (!linked.includes(documentPage) || !isOfficialSunat(documentPage.url()) || !isOfficialSunat(ficha.url())
+            || !onOrigin(ficha.url(), fichaOrigin) || !await hostVisible(ficha)) {
+            throw new LabError('Descarga de Ficha RUC: el documento dejó de estar visible en su contexto y origen autorizados.');
+        }
+    };
+    await confirmSurface();
     const open = await exactControl(ficha, fichaOrigin, openNotice, openCaption);
     let expectedRuc;
     try {
+        await confirmSurface();
         expectedRuc = await readOfficialRuc(ficha);
         if (expected && expected !== expectedRuc) throw new LabError('La ficha cambió de empresa antes de la descarga.');
-        await check?.();
         await open.click();
     } finally {
         await open.dispose();
@@ -152,16 +161,19 @@ export async function downloadOfficialFichaRuc(browser, context, page, output, e
 
     const button = await exactControl(ficha, fichaOrigin, downloadButton, 'Descargar');
     try {
-        const agrees = await button.evaluate((element, expected) => {
-            const notice = element.closest('div.container')?.innerText ?? '';
-            const rucs = new Set(notice.match(/(?<!\d)\d{11}(?!\d)/g) ?? []);
-            return /FICHA\s+RUC/i.test(notice) && /AVISO\s+IMPORTANTE/i.test(notice)
-                && rucs.size === 1 && rucs.has(expected);
-        }, expectedRuc);
-        if (!agrees) throw new LabError('El aviso de descarga no confirma el RUC de la ficha autenticada.');
-        await check?.();
+        const confirmNotice = async () => {
+            await confirmSurface();
+            const agrees = await button.evaluate((element, expected) => {
+                const notice = element.closest('div.container')?.innerText ?? '';
+                const rucs = new Set(notice.match(/(?<!\d)\d{11}(?!\d)/g) ?? []);
+                return /FICHA\s+RUC/i.test(notice) && /AVISO\s+IMPORTANTE/i.test(notice)
+                    && rucs.size === 1 && rucs.has(expected);
+            }, expectedRuc);
+            if (!agrees) throw new LabError('El aviso de descarga no confirma el RUC de la ficha autenticada.');
+        };
+        await confirmNotice();
         return await saveFichaRuc(browser, context, fichaOrigin, expectedRuc, output, async () => {
-            await check?.();
+            await confirmNotice();
             await button.click();
         }, filename);
     } finally {

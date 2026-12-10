@@ -78,8 +78,8 @@ async function openTRegistro(page, check, { timeout, menuTimeout, diagnostic }) 
         : 'Se abrió «Registro individual», pero la lista de consultas de T-Registro no apareció dentro del tiempo de espera.');
 }
 
-async function readPerson(frame, socio, via) {
-    const details = await frame.evaluate(detail => {
+async function readPerson(frame, socio, via, soloEstadoCivil) {
+    const details = await frame.evaluate((detail, soloEstadoCivil) => {
         const content = selector => {
             const el = document.querySelector(selector);
             if (!el?.checkVisibility()) return '';
@@ -88,13 +88,13 @@ async function readPerson(frame, socio, via) {
         };
         return {
             identity: content(detail), fechaNacimiento: content('#tdFecha'), nombre: content('#tdFullName'),
-            campos: {
+            campos: soloEstadoCivil ? { estadoCivil: content('#tdEstadoCivil') } : {
                 nacionalidad: content('#selNacionalidad') || content('#widget_selNacionalidad'),
                 domicilio: content('#tdDireccion1'), telefono: content('#txtTelefono'),
                 correo: content('#txtCorreo'), estadoCivil: content('#tdEstadoCivil'),
             },
         };
-    }, detail);
+    }, detail, soloEstadoCivil);
     const ids = details.identity.match(/\b\d{8}\b/g);
     if (ids?.length !== 1 || ids[0] !== socio.C || normalizeDate(details.fechaNacimiento) !== socio.E
         || normalizedName(details.nombre) !== normalizedName(socio.D)) {
@@ -171,7 +171,7 @@ async function consultIndividuals(page, socios, check, onConsultation, options) 
             await handle.dispose();
         }
         await waitControl(detail, 'Datos de identificación', 10_000);
-        const result = await readPerson(frame, socio, 'registro_individual');
+        const result = await readPerson(frame, socio, 'registro_individual', options.soloEstadoCivil);
         await assertFrame();
         await onConsultation(result);
         await waitControl(back, 'Retornar', 5000);
@@ -180,7 +180,7 @@ async function consultIndividuals(page, socios, check, onConsultation, options) 
     return missing;
 }
 
-async function consultMissingPeople(page, socios, check, onConsultation, { timeout, menuTimeout, diagnostic }) {
+async function consultMissingPeople(page, socios, check, onConsultation, { timeout, menuTimeout, diagnostic, soloEstadoCivil }) {
     for (const socio of socios) {
         await navigateMenu(page, labourReportsMenu, { check, controlTimeout: menuTimeout, diagnostic });
         const deadline = Date.now() + timeout;
@@ -232,18 +232,18 @@ async function consultMissingPeople(page, socios, check, onConsultation, { timeo
         await guard();
         if (!control) throw new TRegistroPending('busqueda_persona_sin_resultado', 'Búsqueda de Persona no devolvió una ficha verificable.');
         await control.dispose();
-        const result = await readPerson(frame, socio, 'busqueda_persona');
+        const result = await readPerson(frame, socio, 'busqueda_persona', soloEstadoCivil);
         await guard();
         await onConsultation(result);
     }
 }
 
 export async function consultTRegistro(page, socios, check, onConsultation, {
-    timeout = 15_000, menuTimeout = timeout, diagnostic = () => {}, searchPerson = false,
+    timeout = 15_000, menuTimeout = timeout, diagnostic = () => {}, searchPerson = false, soloEstadoCivil = false,
 } = {}) {
     if (!socios.length) return null;
     try {
-        const options = { timeout, menuTimeout, diagnostic };
+        const options = { timeout, menuTimeout, diagnostic, soloEstadoCivil };
         const missing = await consultIndividuals(page, socios, check, onConsultation, options);
         if (searchPerson && missing.length) await consultMissingPeople(page, missing, check, onConsultation, options);
         return null;

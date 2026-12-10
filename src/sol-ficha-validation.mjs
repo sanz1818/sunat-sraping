@@ -65,5 +65,6 @@ export function validateFichaInManualSession(folder, expectedRuc, signal, contin
         } finally {
             for (const candidate of observed) candidate.off('dialog', onDialog).off('response', onResponse).off('popup', observe);
         }
-    }, { timeout: 150_000, onIntervention: () => report({ etapa: 'ingreso_manual_sin_envio_automatico' }) });
+    }, { timeout: 150_000, allowContactDeferral: true,
+        onIntervention: () => report({ etapa: 'ingreso_manual_sin_envio_automatico' }) });
 }
